@@ -38,8 +38,8 @@ from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.data.utils import check_det_dataset
 from ultralytics.utils.torch_utils import select_device
 
-from quant4risc5.quantization import apply_quantization, load_quant_config, profile_model
-from quant4risc5.quantization.api import freeze_quantization
+from quant4risc5.quantization import apply_quantization, load_quant_config, profile_model, quantization_model_summary
+from quant4risc5.quantization.api import dequantize_model_output, freeze_quantization
 from quant4risc5.quantization.profiling import print_layers, save_layers
 
 
@@ -299,7 +299,7 @@ def calibrate_detection_model(
     with torch.no_grad():
         for batch_idx, batch in enumerate(loader, start=1):
             images = batch["img"].to(device=device, dtype=dtype, non_blocking=True) / 255
-            model(images)
+            dequantize_model_output(model(images))
             if batch_idx >= num_batches:
                 break
     freeze_quantization(model)
@@ -375,15 +375,22 @@ def evaluate(args: argparse.Namespace) -> dict:
         quant_config = load_quant_config(args.quant_config)
 
     replaced_layers = []
+    quant_summary = {"qconv_layers": 0, "qlinear_layers": 0, "intpath_qconv_layers": 0, "dequant_qconv_layers": 0}
     if quant_config.get("quantization", {}).get("enabled", args.quant_config is not None):
         model, replaced_layers = apply_quantization(model, quant_config, inplace=True)
         model.to(device=device, dtype=dtype)
         make_fuse_noop(model)
+        quant_summary = quantization_model_summary(model)
         calibration_cfg = quant_config.get("quantization", {}).get("calibration", {}) or {}
         calibration_batches = args.calibration_batches
         if calibration_batches is None:
             calibration_batches = int(calibration_cfg.get("num_batches", 10))
-        print(f"quantization enabled | replaced_layers={len(replaced_layers)} | calibration_batches={calibration_batches}", flush=True)
+        print(
+            f"quantization enabled | replaced_layers={len(replaced_layers)} | "
+            f"qconv_layers={quant_summary['qconv_layers']} | intpath_qconv_layers={quant_summary['intpath_qconv_layers']} | "
+            f"calibration_batches={calibration_batches}",
+            flush=True,
+        )
         for layer in replaced_layers:
             print(f"quantized layer {layer['index']}: {layer['type']} {layer['name']}", flush=True)
         calibrate_detection_model(model, calibration_loader, device, calibration_batches, dtype)
@@ -413,6 +420,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         "operator_configs": operator_config_count,
         "generated_operator_configs": generated_config_count,
         "quant_layers": len(replaced_layers),
+        **quant_summary,
         "ultralytics_version": getattr(sys.modules.get("ultralytics"), "__version__", ""),
     }
     result.update(getattr(metrics, "results_dict", {}) or stats)

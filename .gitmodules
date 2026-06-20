@@ -4,3 +4,6 @@
 [submodule "ultralytics"]
 	path = ultralytics
 	url = https://github.com/ultralytics/ultralytics.git
+[submodule "segmentation_models.pytorch"]
+	path = segmentation_models.pytorch
+	url = https://github.com/qubvel-org/segmentation_models.pytorch.git

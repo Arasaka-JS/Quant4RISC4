@@ -39,7 +39,7 @@ from timm.data.transforms_factory import create_transform
 from timm.models import create_model
 from timm.utils import accuracy
 
-from quant4risc5.quantization import apply_quantization, calibrate_model, load_quant_config, profile_model
+from quant4risc5.quantization import apply_quantization, calibrate_model, dequantize_model_output, load_quant_config, profile_model
 from quant4risc5.quantization.profiling import print_layers, save_layers
 
 
@@ -291,7 +291,7 @@ def evaluate(args: argparse.Namespace) -> dict:
             target = target.to(device, non_blocking=True)
 
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=autocast_enabled):
-                output = model(images)
+                output = dequantize_model_output(model(images))
 
             acc1, acc5 = accuracy(output, target, topk=(1, 5))
             batch_size = images.shape[0]

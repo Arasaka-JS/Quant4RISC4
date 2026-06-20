@@ -1,3 +1,6 @@
+from dataclasses import dataclass
+import inspect
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -18,6 +21,144 @@ DTYPES = {
 }
 FLOAT_DTYPES = {torch.float32, torch.float16, torch.bfloat16}
 INT_DTYPES = {torch.int8, torch.uint8, torch.int32}
+
+
+@dataclass
+class BoundaryQuantState:
+    observer: MinMaxObserver
+    scale: torch.Tensor
+    zero_point: torch.Tensor
+    calibrating: bool = True
+
+
+_BOUNDARY_STATES: dict[tuple, BoundaryQuantState] = {}
+_BOUNDARY_REQUANT_ENABLED = True
+
+
+def set_qtensor_boundary_requant(enabled: bool) -> None:
+    global _BOUNDARY_REQUANT_ENABLED
+    _BOUNDARY_REQUANT_ENABLED = enabled
+
+
+def reset_qtensor_boundaries() -> None:
+    _BOUNDARY_STATES.clear()
+
+
+def _boundary_key(op: str) -> tuple:
+    frame = inspect.currentframe()
+    caller = frame.f_back.f_back if frame is not None and frame.f_back is not None else None
+    if caller is None:
+        return (op, "unknown", 0)
+    return (op, caller.f_code.co_filename, caller.f_lineno)
+
+
+def _get_boundary_state(key: tuple, device: torch.device) -> BoundaryQuantState:
+    state = _BOUNDARY_STATES.get(key)
+    if state is None:
+        state = BoundaryQuantState(
+            observer=MinMaxObserver("per_tensor", -1),
+            scale=torch.ones(1, device=device, dtype=torch.float32),
+            zero_point=torch.zeros(1, device=device, dtype=torch.float32),
+        )
+        _BOUNDARY_STATES[key] = state
+    return state
+
+
+def _quantize_with_params(x: torch.Tensor, scale: torch.Tensor, zero_point: torch.Tensor, quant_min: int = -128, quant_max: int = 127) -> "QTensor":
+    scale = scale.to(device=x.device).float()
+    zero_point = zero_point.to(device=x.device).float()
+    q = torch.clamp(torch.round(x.float() / scale) + zero_point, quant_min, quant_max)
+    return QTensor(q=q, scale=scale, zero_point=zero_point)
+
+
+def quantize_qtensor_boundary(key: tuple, x: torch.Tensor, quant_min: int = -128, quant_max: int = 127) -> "QTensor":
+    state = _get_boundary_state(key, x.device)
+    if state.calibrating:
+        state.observer(x)
+        state.scale = symmetric_scale(state.observer.min_val, state.observer.max_val, quant_min, quant_max).to(device=x.device)
+        state.zero_point = torch.zeros_like(state.scale, device=x.device)
+    return _quantize_with_params(x, state.scale, state.zero_point, quant_min, quant_max)
+
+
+def freeze_qtensor_boundaries() -> None:
+    for state in _BOUNDARY_STATES.values():
+        state.scale = symmetric_scale(state.observer.min_val, state.observer.max_val, -128, 127)
+        state.zero_point = torch.zeros_like(state.scale)
+        state.calibrating = False
+
+
+@dataclass
+class QTensor:
+    q: torch.Tensor
+    scale: torch.Tensor
+    zero_point: torch.Tensor
+
+    def dequantize(self) -> torch.Tensor:
+        return (self.q.float() - self.zero_point.to(device=self.q.device).float()) * self.scale.to(device=self.q.device).float()
+
+    def _quantize_like(self, x: torch.Tensor) -> "QTensor":
+        return _quantize_with_params(x, self.scale, self.zero_point)
+
+    def chunk(self, chunks: int, dim: int = 0):
+        return tuple(QTensor(q=item, scale=self.scale, zero_point=self.zero_point) for item in self.q.chunk(chunks, dim))
+
+    def split(self, split_size_or_sections, dim: int = 0):
+        return tuple(QTensor(q=item, scale=self.scale, zero_point=self.zero_point) for item in self.q.split(split_size_or_sections, dim))
+
+    def view(self, *shape):
+        return QTensor(q=self.q.view(*shape), scale=self.scale, zero_point=self.zero_point)
+
+    def reshape(self, *shape):
+        return QTensor(q=self.q.reshape(*shape), scale=self.scale, zero_point=self.zero_point)
+
+    def sigmoid(self):
+        return self.dequantize().sigmoid()
+
+    def __add__(self, other):
+        other_value = other.dequantize() if isinstance(other, QTensor) else other
+        if not _BOUNDARY_REQUANT_ENABLED:
+            return self._quantize_like(self.dequantize() + other_value)
+        return quantize_qtensor_boundary(_boundary_key("add"), self.dequantize() + other_value)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    @property
+    def shape(self):
+        return self.q.shape
+
+    @property
+    def device(self):
+        return self.q.device
+
+    @property
+    def dtype(self):
+        return self.q.dtype
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.cat:
+            tensors = args[0]
+            first = next((item for item in tensors if isinstance(item, QTensor)), None)
+            if first is None:
+                return func(*args, **kwargs)
+            real_tensors = [item.dequantize() if isinstance(item, QTensor) else item for item in tensors]
+            if not _BOUNDARY_REQUANT_ENABLED:
+                return first._quantize_like(func(real_tensors, **kwargs))
+            return quantize_qtensor_boundary(_boundary_key("cat"), func(real_tensors, **kwargs))
+        return NotImplemented
+
+
+def dequantize_qtensor(x):
+    if isinstance(x, QTensor):
+        return x.dequantize()
+    if isinstance(x, tuple):
+        return tuple(dequantize_qtensor(item) for item in x)
+    if isinstance(x, list):
+        return [dequantize_qtensor(item) for item in x]
+    if isinstance(x, dict):
+        return {key: dequantize_qtensor(value) for key, value in x.items()}
+    return x
 
 
 def _dtype(name: str | None, default: torch.dtype) -> torch.dtype:
@@ -224,6 +365,112 @@ class QuantMixin:
         )
         return q.to(output_dtype)
 
+    def _output_quant_params(self, y_real: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._quant_params(
+            self.output_observer.min_val,
+            self.output_observer.max_val,
+            self.output_quant_min,
+            self.output_quant_max,
+            self.output_zero_point_policy,
+            self.requant_config.get("scale") or self.requant_config.get("output_scale"),
+            self.requant_config.get("zero_point") or self.requant_config.get("output_zero_point"),
+            y_real.device,
+        )
+
+    def _quantize_input_tensor(self, x: torch.Tensor) -> QTensor:
+        x = self._prepare_activation(x)
+        if self.activation_mode == "dynamic":
+            scale, zero_point = self._dynamic_params(
+                x,
+                self.activation_quant,
+                self.activation_granularity,
+                self.activation_axis,
+                self.activation_quant_min,
+                self.activation_quant_max,
+                self.activation_zero_point_policy,
+            )
+        else:
+            if self.calibrating:
+                self.activation_observer(x)
+                scale, zero_point = self._quant_params(
+                    self.activation_observer.min_val,
+                    self.activation_observer.max_val,
+                    self.activation_quant_min,
+                    self.activation_quant_max,
+                    self.activation_zero_point_policy,
+                    self.activation_quant.get("scale"),
+                    self.activation_quant.get("zero_point"),
+                    x.device,
+                )
+            else:
+                scale, zero_point = self.activation_scale, self.activation_zero_point
+        q = torch.clamp(torch.round(x.float() / scale.to(device=x.device).float()) + zero_point.to(device=x.device).float(), self.activation_quant_min, self.activation_quant_max)
+        return QTensor(q=q, scale=scale.to(device=x.device), zero_point=zero_point.to(device=x.device))
+
+    def _quantized_weight_tensor(self, device: torch.device) -> QTensor:
+        w = _cast_to_dtype(self.weight, self.weight_source_dtype)
+        if self.weight_mode == "dynamic" or self.calibrating:
+            if self.calibrating:
+                self.weight_observer(w)
+                scale, zero_point = self._quant_params(
+                    self.weight_observer.min_val,
+                    self.weight_observer.max_val,
+                    self.weight_quant_min,
+                    self.weight_quant_max,
+                    self.weight_zero_point_policy,
+                    self.weight_quant.get("scale"),
+                    self.weight_quant.get("zero_point"),
+                    w.device,
+                )
+            else:
+                scale, zero_point = self._dynamic_params(
+                    w,
+                    self.weight_quant,
+                    self.weight_granularity,
+                    self.weight_axis,
+                    self.weight_quant_min,
+                    self.weight_quant_max,
+                    self.weight_zero_point_policy,
+                )
+        else:
+            scale, zero_point = self.weight_scale, self.weight_zero_point
+        scale = scale.to(device=device)
+        zero_point = zero_point.to(device=device)
+        q = torch.clamp(torch.round(w.to(device=device).float() / scale.float()) + zero_point.float(), self.weight_quant_min, self.weight_quant_max)
+        return QTensor(q=q, scale=scale, zero_point=zero_point)
+
+    def _as_qtensor_input(self, x: torch.Tensor | QTensor) -> QTensor:
+        if isinstance(x, QTensor):
+            return x
+        return self._quantize_input_tensor(x)
+
+    def _output_qtensor_from_acc(self, acc: torch.Tensor, x_q: QTensor, w_q: QTensor, output_shape: tuple[int, ...]) -> QTensor:
+        w_scale = w_q.scale.to(device=acc.device).float()
+        if w_scale.numel() > 1:
+            w_scale_view = w_scale.reshape(1, -1, *([1] * (len(output_shape) - 2)))
+        else:
+            w_scale_view = w_scale.reshape(1)
+        acc_scale = x_q.scale.to(device=acc.device).float() * w_scale_view
+        if self.bias is not None and self.bias_enabled:
+            bias = _cast_to_dtype(self.bias, self.bias_dtype).to(device=acc.device).float()
+            bias_scale = acc_scale.reshape(-1) if acc_scale.numel() > 1 else acc_scale.reshape(1)
+            if bias_scale.numel() == 1:
+                bias_int = torch.round(bias / bias_scale)
+            else:
+                bias_int = torch.round(bias / bias_scale)
+            bias_int = bias_int.reshape(1, -1, *([1] * (len(output_shape) - 2)))
+            acc = acc + bias_int
+        y_real = acc * acc_scale
+        if self.calibrating:
+            self.output_observer(y_real)
+            y_scale, y_zero_point = self._output_quant_params(y_real)
+        else:
+            y_scale, y_zero_point = self.output_scale.to(device=acc.device), self.output_zero_point.to(device=acc.device)
+        y_scale = y_scale.to(device=acc.device).float()
+        y_zero_point = y_zero_point.to(device=acc.device).float()
+        q = torch.clamp(torch.round(y_real / y_scale) + y_zero_point, self.output_quant_min, self.output_quant_max)
+        return QTensor(q=q, scale=y_scale, zero_point=y_zero_point)
+
     def _prepare_activation(self, x: torch.Tensor) -> torch.Tensor:
         x = _cast_to_dtype(x, self.activation_source_dtype)
         if self.pre_float_cast.get("enabled", False):
@@ -386,6 +633,17 @@ class QuantMixin:
                 self.requant_config.get("zero_point") or self.requant_config.get("output_zero_point"),
                 self.output_scale.device,
             )
+        else:
+            self.output_scale, self.output_zero_point = self._quant_params(
+                self.output_observer.min_val,
+                self.output_observer.max_val,
+                self.output_quant_min,
+                self.output_quant_max,
+                self.output_zero_point_policy,
+                self.requant_config.get("scale") or self.requant_config.get("output_scale"),
+                self.requant_config.get("zero_point") or self.requant_config.get("output_zero_point"),
+                self.output_scale.device,
+            )
         self.calibrating = False
 
 
@@ -411,6 +669,13 @@ class QConv2d(QuantMixin, nn.Conv2d):
         if not self.quant_active:
             x = self._native_input(x)
             return F.conv2d(x, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups)
+        if self.activation_enabled and self.weight_enabled and not self.dequant_enabled:
+            x_q = self._as_qtensor_input(x)
+            w_q = self._quantized_weight_tensor(x_q.q.device)
+            x_int = x_q.q.float() - x_q.zero_point.to(device=x_q.q.device).float()
+            w_int = w_q.q.float() - w_q.zero_point.to(device=x_q.q.device).float()
+            acc = F.conv2d(x_int, w_int, None, self.stride, self.padding, self.dilation, self.groups)
+            return self._output_qtensor_from_acc(acc, x_q, w_q, tuple(acc.shape))
         q_x = self._quant_activation(x)
         q_w = self._quant_weight().to(device=q_x.device, dtype=q_x.dtype if q_x.dtype in FLOAT_DTYPES else torch.float32)
         q_x = q_x if q_x.dtype in FLOAT_DTYPES else q_x.float()
