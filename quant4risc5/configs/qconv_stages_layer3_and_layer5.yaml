@@ -1,0 +1,37 @@
+quantization:
+  enabled: true
+  algorithm: static_symmetric_int8_fake_quant
+  calibration:
+    enabled: true
+    num_batches: 10
+
+layer_selection:
+  types: [Conv2d]
+  stages:
+    names: [layer3, layer5]
+
+defaults:
+  activation:
+    quant:
+      enabled: true
+      mode: static
+      dtype: int8
+      granularity: per_tensor
+      axis: -1
+      zero_point_policy: symmetric
+      quant_min: -128
+      quant_max: 127
+  weight:
+    quant:
+      enabled: true
+      dtype: int8
+      granularity: per_channel
+      axis: 0
+      zero_point_policy: symmetric
+      quant_min: -128
+      quant_max: 127
+  compute:
+    accumulator_dtype: fp32
+  dequant:
+    enabled: true
+    output_dtype: fp32

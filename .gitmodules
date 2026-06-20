@@ -1,0 +1,6 @@
+[submodule "pytorch-image-models"]
+	path = pytorch-image-models
+	url = https://github.com/huggingface/pytorch-image-models.git
+[submodule "ultralytics"]
+	path = ultralytics
+	url = https://github.com/ultralytics/ultralytics.git

@@ -1,0 +1,46 @@
+quantization:
+  enabled: true
+  algorithm: static_symmetric_int8_fake_quant
+  calibration:
+    enabled: true
+    num_batches: 10
+
+layer_selection:
+  types: [Conv2d]
+  patterns:
+    # Quantize conv1 and conv3 in every block of layer3.
+    - stages: [layer3]
+    # Quantize only conv2 in blocks 0 through 2 of layer4.
+    - stages: [layer4]
+      block_range: [0, 2]
+      convs: [conv2]
+    # Quantize the projection/downsample conv in layer2 block0.
+    - stages: [layer2]
+      blocks: [0]
+      convs: [0]
+
+defaults:
+  activation:
+    quant:
+      enabled: true
+      mode: static
+      dtype: int8
+      granularity: per_tensor
+      axis: -1
+      zero_point_policy: symmetric
+      quant_min: -128
+      quant_max: 127
+  weight:
+    quant:
+      enabled: true
+      dtype: int8
+      granularity: per_channel
+      axis: 0
+      zero_point_policy: symmetric
+      quant_min: -128
+      quant_max: 127
+  compute:
+    accumulator_dtype: fp32
+  dequant:
+    enabled: true
+    output_dtype: fp32
