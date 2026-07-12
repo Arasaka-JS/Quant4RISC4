@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .observers import MinMaxObserver, symmetric_scale
+from .observers import HistogramObserver, MinMaxObserver, symmetric_scale
 
 
 DTYPES = {
@@ -206,6 +206,7 @@ class QuantMixin:
         weight = config.get("weight", {}) or {}
         self.activation_quant = activation.get("quant", {}) or {}
         self.weight_quant = weight.get("quant", {}) or {}
+        self.activation_calibration = activation.get("calibration", {}) or {}
         self.pre_float_cast = activation.get("pre_float_cast", {}) or {}
         self.bias_config = config.get("bias", {}) or {}
         self.epilogue_config = config.get("epilogue", {}) or {}
@@ -250,7 +251,21 @@ class QuantMixin:
         self.dequant_enabled = bool(self.dequant_config.get("enabled", True))
         self.dequant_dtype = _dtype(self.dequant_config.get("output_dtype"), torch.float32)
 
-        self.activation_observer = MinMaxObserver(self.activation_granularity, self.activation_axis)
+        calibration_method = str(
+            self.activation_calibration.get("method", self.activation_quant.get("calibrator", "minmax"))
+        ).lower()
+        if calibration_method == "histogram":
+            if self.activation_granularity != "per_tensor":
+                raise ValueError("Histogram activation calibration only supports per_tensor granularity")
+            self.activation_observer = HistogramObserver(
+                num_bins=int(self.activation_calibration.get("num_bins", self.activation_quant.get("num_bins", 2048))),
+                method=str(self.activation_calibration.get("histogram_method", self.activation_quant.get("histogram_method", "percentile"))),
+                percentile=float(self.activation_calibration.get("percentile", self.activation_quant.get("percentile", 99.99))),
+                start_bin=int(self.activation_calibration.get("start_bin", self.activation_quant.get("start_bin", 128))),
+                stride=int(self.activation_calibration.get("stride", self.activation_quant.get("stride", 1))),
+            )
+        else:
+            self.activation_observer = MinMaxObserver(self.activation_granularity, self.activation_axis)
         self.weight_observer = MinMaxObserver(self.weight_granularity, self.weight_axis)
         self.output_observer = MinMaxObserver("per_tensor", -1)
         self.calibrating = True
@@ -309,6 +324,15 @@ class QuantMixin:
         scale = torch.clamp((max_val - min_val).to(device) / float(quant_max - quant_min), min=eps)
         zero_point = torch.clamp(torch.round(quant_min - min_val.to(device) / scale), quant_min, quant_max)
         return scale, zero_point
+
+    def _activation_range(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(self.activation_observer, HistogramObserver):
+            amax = self.activation_observer.amax(
+                num_bits=8,
+                unsigned=self.activation_quant_min >= 0,
+            ).to(device=device)
+            return -amax, amax
+        return self.activation_observer.min_val, self.activation_observer.max_val
 
     def _dynamic_params(self, x: torch.Tensor, quant: dict, granularity: str, axis: int, quant_min: int, quant_max: int, policy: str):
         x_float = x.detach().float()
@@ -392,9 +416,10 @@ class QuantMixin:
         else:
             if self.calibrating:
                 self.activation_observer(x)
+                min_val, max_val = self._activation_range(x.device)
                 scale, zero_point = self._quant_params(
-                    self.activation_observer.min_val,
-                    self.activation_observer.max_val,
+                    min_val,
+                    max_val,
                     self.activation_quant_min,
                     self.activation_quant_max,
                     self.activation_zero_point_policy,
@@ -602,9 +627,10 @@ class QuantMixin:
 
     def freeze_quant(self) -> None:
         self.weight_observer(_cast_to_dtype(self.weight, self.weight_source_dtype))
+        activation_min, activation_max = self._activation_range(self.activation_scale.device)
         self.activation_scale, self.activation_zero_point = self._quant_params(
-            self.activation_observer.min_val,
-            self.activation_observer.max_val,
+            activation_min,
+            activation_max,
             self.activation_quant_min,
             self.activation_quant_max,
             self.activation_zero_point_policy,
