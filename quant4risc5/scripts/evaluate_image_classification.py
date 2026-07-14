@@ -39,7 +39,7 @@ from timm.data.transforms_factory import create_transform
 from timm.models import create_model
 from timm.utils import accuracy
 
-from quant4risc5.quantization import apply_quantization, calibrate_model, dequantize_model_output, load_quant_config, profile_model
+from quant4risc5.quantization import apply_quantization, calibrate_model, dequantize_model_output, load_quant_config, profile_model, quantization_model_summary
 from quant4risc5.quantization.profiling import print_layers, save_layers
 
 
@@ -121,8 +121,7 @@ def _layer_to_operator_config(template: dict, layer: dict) -> dict:
     op["name"] = layer["name"]
     op["role"] = layer["name"].split(".")[-1]
     op.setdefault("bias", {})["enabled"] = bool(layer.get("bias", False))
-    if not is_linear:
-        op.setdefault("compute", {})["kernel_type"] = "conv2d"
+    op.setdefault("compute", {})["kernel_type"] = "matmul" if is_linear else "conv2d"
     return {"QLinearOp" if is_linear else "QConvOp": op}
 
 
@@ -158,7 +157,7 @@ def load_experiment_quant_config(exp_dir: Path) -> dict:
     return {
         "quantization": {
             "enabled": bool(operators),
-            "algorithm": "static_symmetric_int8_fake_quant",
+            "algorithm": "hardware_aligned_fake_quant",
             "calibration": {"enabled": True, "num_batches": 10},
         },
         "layer_selection": {"types": ["Conv2d", "Linear"]},
@@ -266,9 +265,11 @@ def evaluate(args: argparse.Namespace) -> dict:
     else:
         quant_config = load_quant_config(args.quant_config)
     replaced_layers = []
+    quant_summary = {"qconv_layers": 0, "qlinear_layers": 0}
     if quant_config.get("quantization", {}).get("enabled", args.quant_config is not None):
         model, replaced_layers = apply_quantization(model, quant_config, inplace=True)
         model.to(device=device, dtype=dtype)
+        quant_summary = quantization_model_summary(model)
         calibration_cfg = quant_config.get("quantization", {}).get("calibration", {}) or {}
         calibration_batches = args.calibration_batches
         if calibration_batches is None:
@@ -324,6 +325,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         "operator_configs": operator_config_count,
         "generated_operator_configs": generated_config_count,
         "quant_layers": len(replaced_layers),
+        **quant_summary,
     }
 
 

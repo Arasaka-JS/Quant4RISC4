@@ -131,24 +131,24 @@ def _template_op(template: dict, layer_type: str) -> dict:
 
 def _layer_to_operator_config(template: dict, layer: dict) -> dict:
     is_linear = layer["type"] == "Linear"
-    dtype_name = "fp16" if layer.get("model_dtype") == "fp16" else "fp32"
+    source_dtype = layer.get("model_dtype", "fp32")
+    low_dtype = source_dtype if source_dtype in ("fp16", "bf16") else "fp16"
     op = copy.deepcopy(_template_op(template, layer["type"]))
     op["op_type"] = "QLinear" if is_linear else "QConv"
     op["name"] = layer["name"]
     op["role"] = layer["name"].split(".")[-1]
     activation = op.setdefault("activation", {})
-    activation["source_dtype"] = dtype_name
+    activation["source_dtype"] = source_dtype
     pre_float_cast = activation.setdefault("pre_float_cast", {})
-    pre_float_cast["enabled"] = dtype_name != "fp32"
-    pre_float_cast["dtype"] = dtype_name
-    activation.setdefault("quant", {})["scale_dtype"] = dtype_name
+    pre_float_cast["enabled"] = True
+    pre_float_cast["dtype"] = low_dtype
+    activation.setdefault("quant", {})["scale_dtype"] = low_dtype
     op.setdefault("bias", {})["enabled"] = bool(layer.get("bias", False))
-    op.setdefault("bias", {})["dtype"] = dtype_name
-    op.setdefault("weight", {}).setdefault("quant", {})["scale_dtype"] = dtype_name
-    op.setdefault("compute", {}).setdefault("float_cast", {})["output_dtype"] = dtype_name
-    op.setdefault("dequant", {})["output_dtype"] = dtype_name
-    if not is_linear:
-        op.setdefault("compute", {})["kernel_type"] = "conv2d"
+    op.setdefault("bias", {})["dtype"] = low_dtype
+    op.setdefault("weight", {}).setdefault("quant", {})["scale_dtype"] = low_dtype
+    op.setdefault("float_cast", {})["output_dtype"] = low_dtype
+    op.setdefault("dequant", {})["output_dtype"] = low_dtype
+    op.setdefault("compute", {})["kernel_type"] = "matmul" if is_linear else "conv2d"
     return {"QLinearOp" if is_linear else "QConvOp": op}
 
 
@@ -185,7 +185,7 @@ def load_experiment_quant_config(exp_dir: Path) -> dict:
     return {
         "quantization": {
             "enabled": bool(operators),
-            "algorithm": "static_symmetric_int8_fake_quant",
+            "algorithm": "hardware_aligned_fake_quant",
             "calibration": {"enabled": True, "num_batches": 10},
         },
         "layer_selection": {"types": ["Conv2d", "Linear"]},
@@ -377,7 +377,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         quant_config = load_quant_config(args.quant_config)
 
     replaced_layers = []
-    quant_summary = {"qconv_layers": 0, "qlinear_layers": 0, "intpath_qconv_layers": 0, "dequant_qconv_layers": 0}
+    quant_summary = {"qconv_layers": 0, "qlinear_layers": 0}
     quant_backend = "fp"
     if args.quant_backend == "nvidia":
         model, replaced_layers = apply_nvidia_quantization(model)
@@ -410,14 +410,15 @@ def evaluate(args: argparse.Namespace) -> dict:
             calibration_batches = int(calibration_cfg.get("num_batches", 10))
         print(
             f"quantization enabled | replaced_layers={len(replaced_layers)} | "
-            f"qconv_layers={quant_summary['qconv_layers']} | intpath_qconv_layers={quant_summary['intpath_qconv_layers']} | "
+            f"qconv_layers={quant_summary['qconv_layers']} | "
+            f"fake_w8a8_qconv_layers={quant_summary['fake_w8a8_qconv_layers']} | "
             f"calibration_batches={calibration_batches}",
             flush=True,
         )
         for layer in replaced_layers:
             print(f"quantized layer {layer['index']}: {layer['type']} {layer['name']}", flush=True)
         calibrate_detection_model(model, calibration_loader, device, calibration_batches, dtype)
-        quant_backend = "framework_w8a8"
+        quant_backend = "hardware_aligned_fake_quant"
 
     yolo.model = model
     validator_cls = yolo._smart_load("validator")

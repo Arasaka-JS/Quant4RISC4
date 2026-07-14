@@ -1,0 +1,68 @@
+quantization:
+  enabled: true
+  algorithm: hardware_aligned_fake_quant
+  calibration:
+    enabled: true
+    num_batches: 10
+layer_selection:
+  types:
+  - Conv2d
+  - Linear
+defaults:
+  activation:
+    source_dtype: fp32
+    pre_float_cast:
+      enabled: true
+      dtype: fp16
+      rounding: nearest_even
+    quant:
+      enabled: true
+      mode: static
+      dtype: int8
+      granularity: per_tensor
+      axis: -1
+      scale_dtype: fp16
+      zero_point_policy: symmetric
+      zero_point_dtype: int32
+      quant_min: -128
+      quant_max: 127
+  weight:
+    source_dtype: fp32
+    prequantized: false
+    quant:
+      enabled: true
+      mode: static
+      dtype: int8
+      granularity: per_channel
+      axis: 0
+      scale_dtype: fp16
+      zero_point_policy: symmetric
+      zero_point_dtype: int32
+      quant_min: -128
+      quant_max: 127
+  bias:
+    enabled: true
+    dtype: fp16
+  compute:
+    input_dtype: int8
+    weight_dtype: int8
+    accumulator_dtype: fp32
+    compute_dtype: integer
+  float_cast:
+    enabled: true
+    input_dtype: fp32
+    output_dtype: fp16
+    rounding: nearest_even
+  epilogue:
+    fuse_bias: true
+    activation: none
+    requant:
+      enable: true
+      output_dtype: int8
+      zero_point_policy: symmetric
+      zero_point_dtype: int32
+      quant_min: -128
+      quant_max: 127
+  dequant:
+    enabled: false
+    output_dtype: fp16

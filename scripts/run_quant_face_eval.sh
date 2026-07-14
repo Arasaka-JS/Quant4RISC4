@@ -11,7 +11,7 @@ WORKERS="${WORKERS:-0}"
 DEVICE="${DEVICE:-cpu}"
 CONDA_ENV="${CONDA_ENV:-skw_starvla}"
 CALIBRATION_BATCHES="${CALIBRATION_BATCHES:-10}"
-QUANT_CONFIG="${QUANT_CONFIG:-${ROOT_DIR}/scripts/qconv_all_conv_only.yaml}"
+QUANT_CONFIG="${QUANT_CONFIG:-${ROOT_DIR}/scripts/qconv_qlinear_w8a8_fake_quant.yaml}"
 RESULTS_FILE="${RESULTS_FILE:-${ROOT_DIR}/logs/Face_Recognition/quant_eval_results.json}"
 RESULTS_FORMAT="${RESULTS_FORMAT:-json}"
 

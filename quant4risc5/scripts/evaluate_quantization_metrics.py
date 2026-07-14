@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+import yaml
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -16,7 +17,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from quant4risc5.quantization import apply_quantization, calibrate_model, dequantize_model_output, load_quant_config
-from quant4risc5.quantization.modules import QTensor
 from quant4risc5.quantization.nvidia import apply_nvidia_quantization, calibrate_nvidia_model, nvidia_quant_summary
 
 
@@ -26,6 +26,7 @@ DEFAULT_OUTPUT = ROOT / "logs" / "Quantization_Metrics" / "qlinear_v1_l1_l2.json
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate QLinear L1 operator and L2 layer metrics.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--acceptance-config", type=Path, default=None, help="Optional YAML thresholds for pass/fail evaluation")
     parser.add_argument("--seed", type=int, default=20260713)
     return parser.parse_args()
 
@@ -92,7 +93,7 @@ def evaluate_l1() -> dict:
         "fp32": (copy.deepcopy(linear), {}),
         "nvidia_ptq": nvidia_quantized_copy(linear, calibration_x),
         "framework_w8a8": (
-            framework_quantized_copy(linear, ROOT / "scripts" / "qconv_qlinear_w8a8_fake_int.yaml", calibration_x),
+            framework_quantized_copy(linear, ROOT / "scripts" / "qconv_qlinear_w8a8_fake_quant.yaml", calibration_x),
             {},
         ),
     }
@@ -105,6 +106,39 @@ def evaluate_l1() -> dict:
                 candidate = dequantize_model_output(candidate_model(x))
                 cases[name] = tensor_metrics(reference, candidate)
         results[mode] = {"model": "Linear(32,16)", "mode": mode, "cases": cases, **summary}
+    return results
+
+
+def evaluate_l1_qconv() -> dict:
+    conv = nn.Sequential(nn.Conv2d(3, 4, kernel_size=3, padding=1)).eval()
+    calibration_x = torch.randn(32, 3, 8, 8)
+    boundary_values = torch.tensor([-100.0, -10.0, -1.0, 0.0, 1.0, 10.0, 100.0, 0.0])
+    evaluation_cases = {
+        "normal": torch.randn(8, 3, 8, 8),
+        "uniform": torch.empty(8, 3, 8, 8).uniform_(-3, 3),
+        "boundary": boundary_values.repeat(8 * 3 * 8).reshape(8, 3, 8, 8),
+    }
+    candidates = {
+        "fp32": (copy.deepcopy(conv), {}),
+        "nvidia_ptq": nvidia_quantized_copy(conv, calibration_x),
+        "framework_w8a8": (
+            framework_quantized_copy(
+                conv,
+                ROOT / "scripts" / "qconv_qlinear_w8a8_fake_quant.yaml",
+                calibration_x,
+            ),
+            {},
+        ),
+    }
+    results = {}
+    for mode, (candidate_model, summary) in candidates.items():
+        cases = {}
+        with torch.no_grad():
+            for name, x in evaluation_cases.items():
+                reference = conv(x)
+                candidate = dequantize_model_output(candidate_model(x))
+                cases[name] = tensor_metrics(reference, candidate)
+        results[mode] = {"model": "Conv2d(3,4,3,padding=1)", "mode": mode, "cases": cases, **summary}
     return results
 
 
@@ -126,7 +160,7 @@ def capture_layers(model: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, dic
         module = model.get_submodule(name)
 
         def save_output(_module, _args, output, layer_name=name):
-            outputs[layer_name] = output.dequantize() if isinstance(output, QTensor) else output.detach()
+            outputs[layer_name] = output.detach()
 
         handles.append(module.register_forward_hook(save_output))
     with torch.no_grad():
@@ -145,7 +179,7 @@ def evaluate_l2() -> dict:
         "fp32": (copy.deepcopy(model), {}),
         "nvidia_ptq": nvidia_quantized_copy(model, calibration_x),
         "framework_w8a8": (
-            framework_quantized_copy(model, ROOT / "scripts" / "qconv_qlinear_w8a8_fake_int.yaml", calibration_x),
+            framework_quantized_copy(model, ROOT / "scripts" / "qconv_qlinear_w8a8_fake_quant.yaml", calibration_x),
             {},
         ),
     }
@@ -161,6 +195,7 @@ def evaluate_l2() -> dict:
         results[mode] = {
             "model": "TinyMLP(32,64,10)",
             "mode": mode,
+            "data_source": "synthetic_block_smoke; use task evaluators for real activation samples",
             "layers": layer_results,
             "model_output": {
                 **tensor_metrics(reference_output, candidate_output),
@@ -171,15 +206,58 @@ def evaluate_l2() -> dict:
     return results
 
 
+def evaluate_acceptance(config_path: Path | None, l1_results: list[dict], l2_results: dict) -> dict:
+    if config_path is None:
+        return {"status": "not_evaluated", "reason": "No project acceptance thresholds are configured"}
+    thresholds = yaml.safe_load(config_path.read_text()) or {}
+    l1_thresholds = thresholds.get("l1", {}) or {}
+    l2_thresholds = thresholds.get("l2", {}) or {}
+    violations = []
+
+    for operator_results in l1_results:
+        framework = operator_results["framework_w8a8"]
+        for case_name, metrics in framework["cases"].items():
+            prefix = f"l1.{framework['model']}.{case_name}"
+            if "mse_max" in l1_thresholds and metrics["mse"] > float(l1_thresholds["mse_max"]):
+                violations.append(f"{prefix}.mse={metrics['mse']} > {l1_thresholds['mse_max']}")
+            if "cosine_min" in l1_thresholds and metrics["cosine_similarity"] < float(l1_thresholds["cosine_min"]):
+                violations.append(f"{prefix}.cosine={metrics['cosine_similarity']} < {l1_thresholds['cosine_min']}")
+            if "sqnr_db_min" in l1_thresholds:
+                sqnr = metrics["sqnr_db"]
+                if sqnr is None or sqnr < float(l1_thresholds["sqnr_db_min"]):
+                    violations.append(f"{prefix}.sqnr_db={sqnr} < {l1_thresholds['sqnr_db_min']}")
+
+    framework_l2 = l2_results["framework_w8a8"]
+    for layer_name, metrics in framework_l2["layers"].items():
+        prefix = f"l2.{layer_name}"
+        if "mse_max" in l2_thresholds and metrics["mse"] > float(l2_thresholds["mse_max"]):
+            violations.append(f"{prefix}.mse={metrics['mse']} > {l2_thresholds['mse_max']}")
+        if "kl_max" in l2_thresholds and metrics["kl_divergence"] > float(l2_thresholds["kl_max"]):
+            violations.append(f"{prefix}.kl={metrics['kl_divergence']} > {l2_thresholds['kl_max']}")
+    return {
+        "status": "failed" if violations else "passed",
+        "config": str(config_path),
+        "violations": violations,
+    }
+
+
 def main() -> None:
     args = parse_args()
     torch.manual_seed(args.seed)
+    l1_qlinear = evaluate_l1()
+    l1_qconv = evaluate_l1_qconv()
+    l2_layer = evaluate_l2()
     result = {
         "seed": args.seed,
-        "implementation": "fake quantization; no bit-exact integer kernel",
-        "bit_exact": {"status": "not_applicable", "reason": "Explicitly deferred for fake quantization"},
-        "l1_operator": evaluate_l1(),
-        "l2_layer": evaluate_l2(),
+        "implementation": "hardware-aligned floating-point fake quantization",
+        "bit_exact": {
+            "status": "deferred_to_bitwise_backend",
+            "reason": "Fake quantization aligns configuration and numerical stages but does not execute integer bit formats",
+        },
+        "acceptance": evaluate_acceptance(args.acceptance_config, [l1_qlinear, l1_qconv], l2_layer),
+        "l1_qlinear": l1_qlinear,
+        "l1_qconv": l1_qconv,
+        "l2_layer": l2_layer,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")

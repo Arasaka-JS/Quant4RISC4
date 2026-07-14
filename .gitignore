@@ -3,6 +3,9 @@ datasets/*
 exp/*
 logs/*
 models/*
+facenet_pytorch/
+__pycache__/
+*.py[cod]
+.pytest_cache/
 opencode.json
 AGENTS.md
-

@@ -1,24 +1,28 @@
 quantization:
   enabled: true
-  algorithm: static_symmetric_int8_fake_quant
+  algorithm: hardware_aligned_fake_quant
   calibration:
     enabled: true
     num_batches: 10
-
 layer_selection:
-  types: [Conv2d]
+  types:
+  - Conv2d
   patterns:
-    # Quantize conv1 and conv3 in every block of layer3.
-    - stages: [layer3]
-    # Quantize only conv2 in blocks 0 through 2 of layer4.
-    - stages: [layer4]
-      block_range: [0, 2]
-      convs: [conv2]
-    # Quantize the projection/downsample conv in layer2 block0.
-    - stages: [layer2]
-      blocks: [0]
-      convs: [0]
-
+  - stages:
+    - layer3
+  - stages:
+    - layer4
+    block_range:
+    - 0
+    - 2
+    convs:
+    - conv2
+  - stages:
+    - layer2
+    blocks:
+    - 0
+    convs:
+    - 0
 defaults:
   activation:
     quant:
@@ -30,6 +34,12 @@ defaults:
       zero_point_policy: symmetric
       quant_min: -128
       quant_max: 127
+      scale_dtype: fp16
+      zero_point_dtype: int32
+    pre_float_cast:
+      enabled: true
+      dtype: fp16
+      rounding: nearest_even
   weight:
     quant:
       enabled: true
@@ -39,8 +49,24 @@ defaults:
       zero_point_policy: symmetric
       quant_min: -128
       quant_max: 127
+      scale_dtype: fp16
+      zero_point_dtype: int32
   compute:
     accumulator_dtype: fp32
+    input_dtype: int8
+    weight_dtype: int8
+    compute_dtype: integer
   dequant:
     enabled: true
-    output_dtype: fp32
+    output_dtype: fp16
+  bias:
+    dtype: fp16
+  float_cast:
+    enabled: true
+    input_dtype: fp32
+    output_dtype: fp16
+    rounding: nearest_even
+  epilogue:
+    requant:
+      enable: false
+      output_dtype: int8

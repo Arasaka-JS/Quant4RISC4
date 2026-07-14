@@ -1,13 +1,12 @@
 quantization:
   enabled: true
-  algorithm: static_symmetric_w8a16_fake_quant
+  algorithm: hardware_aligned_fake_quant
   calibration:
     enabled: true
     num_batches: 10
-
 layer_selection:
-  types: [Linear]
-
+  types:
+  - Linear
 defaults:
   activation:
     source_dtype: fp32
@@ -17,6 +16,8 @@ defaults:
       rounding: nearest_even
     quant:
       enabled: false
+      scale_dtype: fp16
+      zero_point_dtype: int32
   weight:
     source_dtype: fp32
     prequantized: false
@@ -38,17 +39,18 @@ defaults:
     input_dtype: fp16
     weight_dtype: fp16
     accumulator_dtype: fp32
-    float_cast:
-      enabled: true
-      input_dtype: fp32
-      output_dtype: fp16
-      rounding: nearest_even
+    compute_dtype: floating
+  float_cast:
+    enabled: true
+    input_dtype: fp32
+    output_dtype: fp16
+    rounding: nearest_even
   epilogue:
     fuse_bias: true
     activation: none
-  requant:
-    enable: false
-    output_dtype: int8
+    requant:
+      enable: false
+      output_dtype: int8
   dequant:
     enabled: true
     output_dtype: fp16
