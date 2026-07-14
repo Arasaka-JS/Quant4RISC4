@@ -9,6 +9,7 @@ DATASET="${DATASET:-${3:-${ROOT_DIR}/datasets/imagenet-1k/val}}"
 BATCH_SIZE="${BATCH_SIZE:-8}"
 WORKERS="${WORKERS:-0}"
 DEVICE="${DEVICE:-cpu}"
+MODEL_DTYPE="${MODEL_DTYPE:-fp32}"
 CONDA_ENV="${CONDA_ENV:-skw_starvla}"
 CALIBRATION_BATCHES="${CALIBRATION_BATCHES:-10}"
 QUANT_CONFIG="${QUANT_CONFIG:-${ROOT_DIR}/scripts/qconv_all_conv_only.yaml}"
@@ -25,6 +26,7 @@ conda run --no-capture-output -n "${CONDA_ENV}" python "${ROOT_DIR}/quant4risc5/
   --batch-size "${BATCH_SIZE}" \
   --workers "${WORKERS}" \
   --device "${DEVICE}" \
+  --model-dtype "${MODEL_DTYPE}" \
   --quant-config "${QUANT_CONFIG}" \
   --calibration-batches "${CALIBRATION_BATCHES}" \
   --results-format "${RESULTS_FORMAT}" \

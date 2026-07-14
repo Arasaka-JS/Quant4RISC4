@@ -39,6 +39,7 @@ from segmentation_models_pytorch.datasets import SimpleOxfordPetDataset
 
 from quant4risc5.quantization import apply_quantization, load_quant_config, profile_model, quantization_model_summary
 from quant4risc5.quantization.api import dequantize_model_output, freeze_quantization
+from quant4risc5.quantization.nvidia import apply_nvidia_quantization, calibrate_nvidia_model, nvidia_quant_summary
 from quant4risc5.quantization.profiling import print_layers, save_layers
 
 
@@ -92,6 +93,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-dtype", choices=tuple(MODEL_DTYPES), default="fp16" if torch.cuda.is_available() else "fp32")
     parser.add_argument("--amp", action="store_true", help="Use torch autocast mixed precision")
     parser.add_argument("--quant-config", type=Path, default=None, help="Optional YAML quantization config")
+    parser.add_argument("--quant-backend", choices=("framework", "nvidia"), default="framework")
     parser.add_argument("--experiment", default=None, help="Experiment name under exp/, e.g. seg")
     parser.add_argument("--exp-root", type=Path, default=DEFAULT_EXP_ROOT, help="Root directory containing experiments")
     parser.add_argument("--exp-dir", type=Path, default=None, help="Explicit experiment directory")
@@ -664,7 +666,27 @@ def evaluate(args: argparse.Namespace) -> dict:
 
     replaced_layers = []
     quant_summary = {"qconv_layers": 0, "qlinear_layers": 0, "intpath_qconv_layers": 0, "dequant_qconv_layers": 0}
-    if quant_config.get("quantization", {}).get("enabled", args.quant_config is not None):
+    quant_backend = "fp"
+    if args.quant_backend == "nvidia":
+        model, replaced_layers = apply_nvidia_quantization(model)
+        model.to(device=device, dtype=dtype)
+        calibration_batches = args.calibration_batches if args.calibration_batches is not None else 10
+        calibrate_nvidia_model(
+            model,
+            calibration_loader,
+            device,
+            dtype,
+            calibration_batches,
+            lambda batch: batch[0],
+        )
+        quant_summary = nvidia_quant_summary(model)
+        quant_backend = "nvidia_ptq"
+        print(
+            f"NVIDIA quantization enabled | replaced_layers={len(replaced_layers)} | "
+            f"calibration_batches={calibration_batches}",
+            flush=True,
+        )
+    elif quant_config.get("quantization", {}).get("enabled", args.quant_config is not None):
         model, replaced_layers = apply_quantization(model, quant_config, inplace=True)
         model.to(device=device, dtype=dtype)
         quant_summary = quantization_model_summary(model)
@@ -681,6 +703,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         for layer in replaced_layers:
             print(f"quantized layer {layer['index']}: {layer['type']} {layer['name']}", flush=True)
         calibrate_segmentation_model(model, calibration_loader, device, calibration_batches, dtype)
+        quant_backend = "framework_w8a8"
 
     start = time.monotonic()
     if args.backend == "torchvision-maskrcnn":
@@ -728,6 +751,7 @@ def evaluate(args: argparse.Namespace) -> dict:
         "elapsed_sec": elapsed,
         "experiment": str(exp_dir) if exp_dir else "",
         "quant_config": str(args.quant_config) if args.quant_config else "",
+        "quant_backend": quant_backend,
         "operator_configs": operator_config_count,
         "generated_operator_configs": generated_config_count,
         "quant_layers": len(replaced_layers),

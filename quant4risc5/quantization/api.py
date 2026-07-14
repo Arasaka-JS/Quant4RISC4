@@ -52,7 +52,7 @@ def _patch_qtensor_module_call() -> None:
         reference = None
         boundary_modules = ()
         should_boundary_quantize = isinstance(self, boundary_modules)
-        if not isinstance(self, QConv2d):
+        if not isinstance(self, (QConv2d, QLinear)):
             reference = _first_qtensor(args) or _first_qtensor(kwargs)
             args = dequantize_qtensor(args)
             kwargs = dequantize_qtensor(kwargs)
@@ -172,6 +172,8 @@ def _matches(name: str, module: nn.Module, index: int, selection: dict) -> bool:
 
 
 def _set_child(root: nn.Module, name: str, child: nn.Module) -> None:
+    if not name:
+        raise ValueError("apply_quantization requires a container model and cannot replace the root module")
     parts = name.split(".")
     parent = root
     for part in parts[:-1]:
@@ -253,11 +255,24 @@ def quantization_model_summary(model: nn.Module) -> dict[str, int]:
         for module in qconv_layers
         if module.activation_enabled and module.weight_enabled and not module.dequant_enabled
     ]
+    intpath_qlinear_layers = [
+        module
+        for module in qlinear_layers
+        if module.activation_enabled and module.weight_enabled and not module.dequant_enabled
+    ]
+    w8a16_layers = [
+        module
+        for module in [*qconv_layers, *qlinear_layers]
+        if not module.activation_enabled and module.weight_enabled
+    ]
     return {
         "qconv_layers": len(qconv_layers),
         "qlinear_layers": len(qlinear_layers),
         "intpath_qconv_layers": len(intpath_qconv_layers),
         "dequant_qconv_layers": len(qconv_layers) - len(intpath_qconv_layers),
+        "intpath_qlinear_layers": len(intpath_qlinear_layers),
+        "dequant_qlinear_layers": len(qlinear_layers) - len(intpath_qlinear_layers),
+        "w8a16_layers": len(w8a16_layers),
     }
 
 
@@ -269,8 +284,7 @@ def calibrate_model(
     input_dtype: torch.dtype | None = None,
 ) -> None:
     if num_batches <= 0:
-        freeze_quantization(model)
-        return
+        raise ValueError("num_batches must be greater than zero for static quantization calibration")
     was_training = model.training
     model.eval()
     with torch.no_grad():
