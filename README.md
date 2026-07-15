@@ -6,7 +6,6 @@
 
 ## 已验证环境
 
-本页参考结果于 2026-07-14 在以下环境产生：
 
 | 组件 | 版本 |
 | --- | --- |
@@ -255,39 +254,3 @@ Boundary 输入超过仅由正态校准数据确定的激活范围，因此发�
 | 本框架 W8A8 | 75.2292 | 92.4484 | -0.7387 | -0.3423 | 54 |
 
 本框架的 53 个 Conv2d 和 1 个 Linear 均走 W8A8 fake quant；54 层全部是逻辑 INT8 输出、物理浮点输出，并统一使用 FP32 GEMM 仿真。
-
-### COCO YOLO26n 全量
-
-统一设置：FP32 模型输入、`yolo26n.pt`、COCO val2017 全部 5,000 张、`imgsz=640`。NVIDIA PTQ 使用 10 个 calibration batches。
-
-| 后端 | Precision | Recall | mAP50 | mAP50-95 | 量化层 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| FP32 | 0.649859 | 0.506808 | 0.550019 | 0.395196 | 0 |
-| NVIDIA PTQ | 0.635129 | 0.479925 | 0.521757 | 0.360383 | 102 |
-
-本轮尚未运行本框架 W8A8 的 YOLO26n 全量结果，因此该表不提供本框架检测分数。
-
-## 当前未统计项目
-
-以下结果按本轮范围暂不统计：
-
-- 本框架 W8A8 YOLO26n 全量检测
-- 图像分割三后端
-- 人脸识别三后端
-- PPL、姿态估计和生成模型指标
-- 逐比特后端 bit-exact 指标
-
-L1/L2 当前未配置项目验收阈值，所以原始结果中的 acceptance 状态是 `not_evaluated`。bit-exact 明确标记为 `deferred_to_bitwise_backend`。
-
-## 原始结果文件
-
-```text
-logs/Quantization_Metrics/full_all_backends.json
-logs/Image_Classification/full_resnet50_fp32.json
-logs/Image_Classification/full_resnet50_nvidia_ptq.json
-logs/Image_Classification/full_resnet50_framework_w8a8.json
-logs/Object_Detection/full_yolo26n_fp32.json
-logs/Object_Detection/full_yolo26n_nvidia_ptq.json
-```
-
-`logs/` 默认不提交 Git。README 中的表格是当前可复现参考值，正式回归应重新运行命令并保留对应 JSON。
